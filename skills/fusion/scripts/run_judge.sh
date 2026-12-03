@@ -1,69 +1,18 @@
 #!/usr/bin/env bash
-# run_judge.sh — the DISCERNMENT stage. Runs the judge over the panel's anonymized answers.
-#
-# This is the middle stage of the Sain Industries Fusion pipeline:
-#     fan out (blind panelists) → [ run_judge.sh: discernment ] → Fable 5.1 synthesizes
-#
-# Default judge: **Claude Fable 5.1**, run as a FRESH headless `claude` subprocess. Running the judge cold —
-# instead of having the orchestrator judge inline — keeps discernment blind: the subprocess sees only the
-# anonymized answers, not the orchestrator's memory of which panelist ran where. Optional: GPT-5.6 (codex)
-# as the judge, via the [judge] arg or FUSION_JUDGE=gpt5.6 (the legacy token gpt5.5 is also accepted).
-#
-# The judge does NOT write the final answer. It produces a structured discernment doc that the Fable 5.1
-# synthesizer consumes: per-panelist assessment, consensus, adjudicated contradictions, partial coverage,
-# unique insights, blind spots, and a verdict on what's load-bearing vs weak.
-#
-# Usage:
-#   run_judge.sh <task_file> <answers_dir> <output_file> [reasoning_effort] [judge]
-#
-# - <task_file>    : the original user task, verbatim.
-# - <answers_dir>  : a directory of anonymized panelist answers named panelist_A.md, panelist_B.md, ...
-#                    ANONYMITY IS THE CALLER'S JOB: write the answers under shuffled A/B/C labels and keep
-#                    the label→model map yourself. The judge must not be able to tell which answer came
-#                    from its own model family — a Fable judge could otherwise favor the Fable panelist,
-#                    and a GPT-5.6 judge the codex panelist. That's how we neutralize self-preference bias.
-# - <output_file>  : where the discernment doc is written (the judge's final message only).
-# - reasoning_effort : low | medium | high (default: high). Applies to the codex judge; the claude judge
-#                    reasons at its own default and ignores it.
-# - judge          : fable5 (default) | gpt5.6 (gpt5.5 accepted for legacy). Also settable via FUSION_JUDGE.
-#
-# Exit codes:
-#   0   discernment written to <output_file>
-#   2   judge CLI not installed             -> caller (the orchestrator) does the discernment inline
-#   1   judge ran but failed/empty/off-task -> same inline fallback
-#
-# The caller (SKILL.md) treats any non-zero exit as "judge unavailable" and has the orchestrating Fable
-# session do the discernment itself before synthesizing — a failed judge degrades the run, never breaks it.
-
-set -uo pipefail
-
+# Usage: run_judge.sh <public_task_file> <answers_dir> <output_file> [effort] [judge]
+set -euo pipefail
+umask 077
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# shellcheck source=/dev/null
 . "$HERE/_lib.sh"
-
-task_file="${1:?usage: run_judge.sh <task_file> <answers_dir> <output_file> [reasoning_effort] [judge]}"
-answers_dir="${2:?usage: run_judge.sh <task_file> <answers_dir> <output_file> [reasoning_effort] [judge]}"
-output_file="${3:?usage: run_judge.sh <task_file> <answers_dir> <output_file> [reasoning_effort] [judge]}"
+task_file="${1:?missing task file}"
+answers_dir="${2:?missing answers directory}"
+output_file="${3:?missing output file}"
 effort="${4:-high}"
-judge="${5:-${FUSION_JUDGE:-fable5}}"
-
+judge="${5:-${FUSION_JUDGE:-opus5.5}}"
 case "$judge" in
-  fable5)
-    if ! command -v claude >/dev/null 2>&1; then
-      echo "[run_judge.sh] claude CLI not installed — caller should do the discernment inline." >&2
-      exit 2
-    fi
-    ;;
-  gpt5.6|gpt5.5)
-    if ! command -v codex >/dev/null 2>&1; then
-      echo "[run_judge.sh] codex CLI not installed — caller should do the discernment inline (or use judge=fable5)." >&2
-      exit 2
-    fi
-    ;;
-  *)
-    echo "[run_judge.sh] unknown judge '$judge' (expected fable5 or gpt5.6)." >&2
-    exit 2
-    ;;
+  opus5.5|opus4.8|fable5) provider=claude ;;
+  gpt6.2-astra|gpt5.6|gpt5.5) provider=codex; export CODEX_PANELIST_MODEL="${JUDGE_MODEL:-gpt-6.2-astra}" ;;
+  *) echo "Unsupported Fusion judge: $judge" >&2; exit 2 ;;
 esac
 
 shopt -s nullglob
@@ -90,9 +39,7 @@ actually correct and well-supported versus what is plausible but weak.
 The panelist answers are anonymized (Panelist A, B, ...). You do not know which model wrote which, and you
 must not guess or favor any "style" — judge only on substance and evidence.
 
-If the task is a coding/artifact task and the answers contain code, RUN it: you have a writable sandbox and
-bash. Build/execute each candidate, record what passes and what breaks, and let observed behavior outrank
-which one "looks" better. If it genuinely can't be executed here, say so and reason about the seams.
+Use only the supplied evidence. Do not use tools, execute suggested code, or claim that you ran tests. Distinguish proposed validation from evidence of completed checks.
 
 Produce a structured DISCERNMENT doc with exactly these sections:
 
@@ -137,43 +84,8 @@ EOF
   done
 } > "$prompt_file"
 
-if [ "$judge" = "fable5" ]; then
-  # Fresh blind Fable 5.1 subprocess: cold context, anonymized answers only. Runs in the scratch dir so any
-  # file writes (Track A candidate runs) never touch the repo; wall-clock bounded like every other stage.
-  judge_model="${FUSION_CLAUDE_MODEL:-claude-fable-5-1}"
-  ( cd "$scratch" && fusion_run_timeout "$(fusion_default_timeout)" claude \
-      --print \
-      --dangerously-skip-permissions \
-      --model "$judge_model" \
-      "$(cat "$prompt_file")" ) > "$output_file" 2> "$scratch/stream.log"
-  status=$?
-else
-  # GPT-5.6 judge via codex. Hermetic codex home (auth only) + ignore user config so the judge can't
-  # inherit cross-project context from ~/.codex (Finding #0 — a contaminated judge once confabulated an
-  # unrelated project's task).
-  judge_model="${JUDGE_MODEL:-gpt-5.6-sol}"   # override to A/B the codex judge
-  export CODEX_HOME="$(fusion_codex_home)"
-  fusion_run_timeout "$(fusion_default_timeout)" codex exec \
-    --skip-git-repo-check \
-    --ignore-user-config \
-    --cd "$scratch" \
-    -s workspace-write \
-    -c tools.web_search=true \
-    -c "model_reasoning_effort=$effort" \
-    -m "$judge_model" \
-    -o "$output_file" \
-    - < "$prompt_file" \
-    > "$scratch/stream.log" 2>&1
-  status=$?
-fi
-
-if [ $status -eq 124 ]; then
-  echo "[run_judge.sh] $judge judge timed out after $(fusion_default_timeout)s — caller should do the discernment inline." >&2
-  exit 1
-fi
-if [ $status -ne 0 ] || [ ! -s "$output_file" ]; then
-  echo "[run_judge.sh] $judge judge exited $status; tail of log:" >&2
-  tail -20 "$scratch/stream.log" >&2
+if ! bash "$HERE/run_snapshot.sh" "$provider" "$prompt_file" "$output_file" "$effort"; then
+  echo "[run_judge.sh] $judge judge unavailable; disclose the fallback." >&2
   exit 1
 fi
 
@@ -188,4 +100,4 @@ if [ -n "$missing" ]; then
   echo "[run_judge.sh] judge output missing required sections:${missing} — treating as failed; caller should do the discernment inline." >&2
   exit 1
 fi
-echo "[run_judge.sh] ok -> $output_file (judge=$judge model=$judge_model, effort=$effort, panelists=${#answers[@]})"
+echo "[run_judge.sh] ok -> $output_file (judge=$judge, effort=$effort, panelists=${#answers[@]})"
