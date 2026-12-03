@@ -38,6 +38,18 @@ changes, deployments and external communications in the parent task.
 Optional environment overrides: `FUSION_CLAUDE_MODEL`, `CODEX_PANELIST_MODEL`,
 `FUSION_JUDGE=gpt6.2-astra`, `JUDGE_MODEL`, and `FUSION_TIMEOUT` (seconds).
 
+## Use the current Codex app session
+
+Open this repository in Codex, select **GPT-6.2 Astra** and invoke
+`$fusion-native` from the app's skill picker. The
+[project-local adapter](.agents/skills/fusion-native/SKILL.md) uses that session
+for the OpenAI review; it never launches a nested Codex CLI. If Astra is unavailable
+or fails inference, select **GPT-6.2 Sol** (`gpt-6.2-sol`) in the app and label
+its answer as a fallback. This cannot fix pre-model CLI permission errors. Fusion still needs a
+working Claude Opus 5.5 snapshot runner to complete a full panel. The distinct
+skill name avoids ambiguity with any older installed `$fusion`. If the new
+skill does not appear after updating the checkout, restart Codex.
+
 ## License
 
 See [LICENSE](LICENSE).
